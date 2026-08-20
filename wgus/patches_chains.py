@@ -1,4 +1,5 @@
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from pydantic import BaseModel, HttpUrl
@@ -6,6 +7,27 @@ from pydantic import BaseModel, HttpUrl
 from . import requests
 from .constants import INSTALLATION_ID, META_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION
 from .metadata import Metadata, get_metadata
+
+MAX_REDIRECTS = 3
+
+
+class ChangedGameInfo(BaseModel):
+    """Sent instead of a chain when the application moved: `redirect_url` to
+    another WGUS host, `redirect_application_id` to another app id, or both."""
+
+    redirect_url: Optional[str]
+    redirect_application_id: Optional[str]
+
+    @classmethod
+    def parse(cls, xml: Optional[ElementTree.Element]) -> Optional["ChangedGameInfo"]:
+        if xml is None:
+            return None
+        return cls.parse_obj(
+            dict(
+                redirect_url=xml.findtext("redirect_url"),
+                redirect_application_id=xml.findtext("redirect_application_id"),
+            )
+        )
 
 
 class PatchTorrent(BaseModel):
@@ -91,8 +113,10 @@ class PatchesChain(BaseModel):
 class PatchesChains(BaseModel):
     patches_chain: List[PatchesChain]
     webseeds: List[WebSeedURL]
-    meta_need_update: bool
-    version_name: str
+    # A redirect response carries none of these, so they stay optional.
+    meta_need_update: Optional[bool]
+    version_name: Optional[str]
+    changed_game_info: Optional[ChangedGameInfo]
 
     @classmethod
     def parse(cls, text: str) -> "PatchesChains":
@@ -103,8 +127,9 @@ class PatchesChains(BaseModel):
                     PatchesChain.parse(pc) for pc in xml.iterfind("patches_chain")
                 ],
                 webseeds=[WebSeedURL.parse(p) for p in xml.iterfind("web_seeds/url")],
-                meta_need_update=xml.find("meta_need_update").text,
-                version_name=xml.find("version_name").text,
+                meta_need_update=xml.findtext("meta_need_update"),
+                version_name=xml.findtext("version_name"),
+                changed_game_info=ChangedGameInfo.parse(xml.find("changed_game_info")),
             )
         )
 
@@ -115,6 +140,7 @@ async def get_patches_chains(
     versions: Optional[Dict[str, str]] = None,
     query: Optional[Dict[str, str]] = None,
     meta: Optional[Metadata] = None,
+    redirects: int = MAX_REDIRECTS,
 ) -> PatchesChains:
     if query is None:
         query = {}
@@ -144,6 +170,27 @@ async def get_patches_chains(
     for p in client_type_info.parts:
         query.setdefault(f"{p.id}_current_version", versions.get(p.id, "0"))
 
-    return PatchesChains.parse(
+    chains = PatchesChains.parse(
         await requests.get(host, "/api/v1/patches_chain/", query)
     )
+
+    # A moved application answers with a pointer instead of a chain, so follow
+    # it: WOT.CT.PRODUCTION is served by another host than wgus-wotct now, and
+    # the old one only replies with the new address.
+    changed = chains.changed_game_info
+    if changed is not None and redirects > 0:
+        next_host = host
+        if changed.redirect_url:
+            next_host = urlsplit(changed.redirect_url).netloc or host
+        next_guid = changed.redirect_application_id or guid
+        if (next_host, next_guid) != (host, guid):
+            # The new host has its own metadata, so resolve everything again
+            # rather than replaying a query built for the old one.
+            return await get_patches_chains(
+                next_host,
+                next_guid,
+                versions,
+                redirects=redirects - 1,
+            )
+
+    return chains
